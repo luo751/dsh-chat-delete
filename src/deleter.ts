@@ -21,7 +21,7 @@ import type {
 
 const EFFECT_SYMBOL = Symbol.for('cordis.effect')
 export const PLUGIN_NAME = 'dsh-chat-delete'
-export const PLUGIN_VERSION = '0.1.1'
+export const PLUGIN_VERSION = '0.2.0'
 
 function getService<T>(ctx: Context | undefined, key: string): T | undefined {
   if (!ctx) return undefined

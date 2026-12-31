@@ -302,55 +302,110 @@ window.__ModuleLoader__.load({
       return sessionId
     }
 
-    function isCurrentMainSession(ctx, sessionId) {
+    function getCurrentMainSessionId(ctx) {
       try {
         var uiSession = getService(ctx, 'uiSession')
         if (uiSession && uiSession.selection && typeof uiSession.selection.getSnapshot === 'function') {
           var sel = uiSession.selection.getSnapshot()
-          if (sel && sel.sessionId === sessionId) return true
+          if (sel && sel.sessionId) return sel.sessionId
+        }
+        if (uiSession && uiSession.adapter && uiSession.adapter.current && typeof uiSession.adapter.current.getSnapshot === 'function') {
+          var bound = uiSession.adapter.current.getSnapshot()
+          if (bound && bound.props && bound.props.sessionId) return bound.props.sessionId
         }
       } catch (e) {
         /* ignore */
       }
-      return false
+      try {
+        var sessions = getService(ctx, 'sessions')
+        if (sessions && sessions.list && typeof sessions.list.getSnapshot === 'function') {
+          var listSnap = sessions.list.getSnapshot()
+          if (listSnap && listSnap.selectedSessionId) return listSnap.selectedSessionId
+        }
+      } catch (e) {
+        /* ignore */
+      }
+      return null
     }
 
-    function isArchivedSession(ctx, sessionId) {
+    function findFallbackSessionId(ctx, deletedSet) {
       try {
+        var archivedSet = new Set()
         var workspaces = getService(ctx, 'workspaces')
         if (workspaces && workspaces.list && typeof workspaces.list.getSnapshot === 'function') {
-          var snap = workspaces.list.getSnapshot()
-          if (snap && Array.isArray(snap.archivedSessionIds)) {
-            return snap.archivedSessionIds.indexOf(sessionId) !== -1
+          var wsSnap = workspaces.list.getSnapshot()
+          if (wsSnap && Array.isArray(wsSnap.archivedSessionIds)) {
+            for (var a = 0; a < wsSnap.archivedSessionIds.length; a++) {
+              archivedSet.add(wsSnap.archivedSessionIds[a])
+            }
+          }
+        }
+        var sessions = getService(ctx, 'sessions')
+        var listSnap = sessions && sessions.list && typeof sessions.list.getSnapshot === 'function'
+          ? sessions.list.getSnapshot()
+          : null
+        var items = listSnap && Array.isArray(listSnap.items) ? listSnap.items : []
+        for (var i = 0; i < items.length; i++) {
+          var it = items[i]
+          var id = it && (it.id || it.sessionId)
+          if (!id || deletedSet.has(id) || archivedSet.has(id)) continue
+          if (it.origin === 'subagent' || it.origin === 'side') continue
+          return id
+        }
+      } catch (e) {
+        /* ignore */
+      }
+      return null
+    }
+
+    function clearCurrentSelectionAfterDelete(ctx, deletedIds) {
+      var list = Array.isArray(deletedIds) ? deletedIds : (deletedIds ? [deletedIds] : [])
+      if (list.length === 0) return
+      var deletedSet = new Set(list)
+      var currentId = getCurrentMainSessionId(ctx)
+      if (!currentId || !deletedSet.has(currentId)) return
+
+      var cleared = false
+      try {
+        var uiSession = getService(ctx, 'uiSession')
+        if (uiSession) {
+          if (typeof uiSession.clearSelection === 'function') {
+            uiSession.clearSelection()
+            cleared = true
+          } else if (typeof uiSession.setSelection === 'function') {
+            uiSession.setSelection(null)
+            cleared = true
+          } else if (typeof uiSession.select === 'function') {
+            uiSession.select(null)
+            cleared = true
           }
         }
       } catch (e) {
         /* ignore */
       }
-      return false
-    }
 
-    async function clearCurrentSelectionIfNeeded(ctx, sessionId) {
-      if (!isCurrentMainSession(ctx, sessionId)) return
-      try {
-        var uiWorkspace = getService(ctx, 'uiWorkspace')
-        // Calling `ctx.uiWorkspace.archiveSession` directly (not the row action wrapper)
-        // silently invokes `clearMain()` without emitting an archive toast, releasing the
-        // main view reference cleanly before permanent deletion removes the session.
-        if (uiWorkspace && typeof uiWorkspace.archiveSession === 'function' && !isArchivedSession(ctx, sessionId)) {
-          await uiWorkspace.archiveSession(sessionId, { stopActivity: true })
-          return
+      if (!cleared) {
+        try {
+          var uiWorkspace = getService(ctx, 'uiWorkspace')
+          var nextId = findFallbackSessionId(ctx, deletedSet)
+          if (nextId && uiWorkspace && typeof uiWorkspace.openSession === 'function') {
+            uiWorkspace.openSession(nextId)
+            cleared = true
+          }
+        } catch (e) {
+          /* ignore */
         }
-      } catch (e) {
-        /* fall through to delete anyway */
       }
-      try {
-        var layout = getService(ctx, 'layout')
-        if (layout && typeof layout.selectPanel === 'function') {
-          layout.selectPanel(null)
+
+      if (!cleared) {
+        try {
+          var layout = getService(ctx, 'layout')
+          if (layout && typeof layout.selectPanel === 'function') {
+            layout.selectPanel(null)
+          }
+        } catch (e) {
+          /* ignore */
         }
-      } catch (e) {
-        /* ignore */
       }
     }
 
@@ -773,14 +828,11 @@ window.__ModuleLoader__.load({
           react.useEffect(function () {
             if (typeof window === 'undefined') return
             var onMsg = function (ev) {
-              if (!ev || !ev.data || typeof ev.data !== 'object') return
+              if (!ev || typeof location === 'undefined' || ev.origin !== location.origin) return
+              if (!ev.data || typeof ev.data !== 'object') return
               if (ev.data.type === 'dsh-chat-delete:deleted') {
                 var ids = Array.isArray(ev.data.deletedIds) ? ev.data.deletedIds : []
-                for (var i = 0; i < ids.length; i++) {
-                  if (isCurrentMainSession(ctx, ids[i])) {
-                    clearCurrentSelectionIfNeeded(ctx, ids[i])
-                  }
-                }
+                clearCurrentSelectionAfterDelete(ctx, ids)
                 refreshSessionsQuietly(ctx)
               } else if (ev.data.type === 'dsh-chat-delete:settings' && ev.data.settings) {
                 settingsStore.set(ev.data.settings)
@@ -907,7 +959,6 @@ window.__ModuleLoader__.load({
 
       async function executeDelete(sessionId, displayTitle) {
         var title = displayTitle || resolveDisplayTitle(ctx, sessionId)
-        await clearCurrentSelectionIfNeeded(ctx, sessionId)
         var res = await fetchJson(resolvePluginUrl('/api/delete'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -916,6 +967,8 @@ window.__ModuleLoader__.load({
         if (!res || !res.ok) {
           throw new Error((res && res.message) || getStrings(detectIsZh(ctx)).deleteFailed)
         }
+        var deletedIds = Array.isArray(res.deletedIds) && res.deletedIds.length > 0 ? res.deletedIds : [sessionId]
+        clearCurrentSelectionAfterDelete(ctx, deletedIds)
         refreshSessionsQuietly(ctx)
         notifyUser(ctx, getStrings(detectIsZh(ctx)).deletedToast(title), true)
         return res

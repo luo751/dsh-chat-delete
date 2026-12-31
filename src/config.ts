@@ -1,7 +1,22 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { SessionDeleteSettings } from './types.js'
+
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const MAX_RENAME_RETRIES = 3
+
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {
+    const end = Date.now() + ms
+    while (Date.now() < end) {
+      // Fallback short spin if SharedArrayBuffer is unavailable
+    }
+  }
+}
 
 export function resolveDshHome(): string {
   const fromEnv = process.env.DSH_HOME?.trim()
@@ -55,14 +70,33 @@ export class ConfigManager {
   }
 
   private saveToDisk(): void {
+    const dir = dirname(this.configPath)
+    const tmp = `${this.configPath}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`
     try {
-      const dir = join(this.configPath, '..')
       mkdirSync(dir, { recursive: true })
-      const tmp = `${this.configPath}.tmp-${process.pid}-${Date.now()}`
       writeFileSync(tmp, JSON.stringify(this.settings, null, 2) + '\n', 'utf8')
-      renameSync(tmp, this.configPath)
+      for (let attempt = 0; attempt <= MAX_RENAME_RETRIES; attempt += 1) {
+        try {
+          renameSync(tmp, this.configPath)
+          return
+        } catch (error: unknown) {
+          const code =
+            error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+              ? (error as { code: string }).code
+              : ''
+          if (!RETRYABLE_RENAME_CODES.has(code) || attempt === MAX_RENAME_RETRIES) {
+            throw error
+          }
+          sleepSync(15 * (attempt + 1))
+        }
+      }
     } catch {
-      // Fail-open: never crash host if disk write fails
+      // Fail-open: never crash host if disk write fails, and remove any leftover temp file
+      try {
+        rmSync(tmp, { force: true })
+      } catch {
+        // ignore cleanup failure
+      }
     }
   }
 

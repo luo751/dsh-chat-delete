@@ -2,6 +2,27 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { SessionDeleteApi, SessionDeleteSettings } from './types.js'
 
 const MAX_BODY_BYTES = 1024 * 1024
+const PLUGIN_MOUNT_SEGMENT = '/dsh-chat-delete'
+
+class HttpBodyError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'HttpBodyError'
+  }
+}
+
+export function normalizePluginRoutePath(rawPathname: string): string {
+  const idx = rawPathname.indexOf(PLUGIN_MOUNT_SEGMENT)
+  let sub = idx >= 0 ? rawPathname.slice(idx + PLUGIN_MOUNT_SEGMENT.length) : rawPathname
+  if (!sub || sub === '/') return '/'
+  if (!sub.startsWith('/')) sub = `/${sub}`
+  while (sub.length > 1 && sub.endsWith('/')) sub = sub.slice(0, -1)
+  return sub || '/'
+}
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body)
@@ -19,21 +40,40 @@ function sendHtml(res: ServerResponse, html: string): void {
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const declaredLen = Number(req.headers['content-length'] ?? 0)
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_BODY_BYTES) {
+    try {
+      req.pause()
+    } catch {
+      // ignore
+    }
+    throw new HttpBodyError(413, 'PAYLOAD_TOO_LARGE', 'Request body too large')
+  }
   const chunks: Buffer[] = []
   let total = 0
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     total += buf.length
     if (total > MAX_BODY_BYTES) {
-      throw new Error('Request body too large')
+      try {
+        req.pause()
+      } catch {
+        // ignore
+      }
+      throw new HttpBodyError(413, 'PAYLOAD_TOO_LARGE', 'Request body too large')
     }
     chunks.push(buf)
   }
   const text = Buffer.concat(chunks).toString('utf8').trim()
   if (!text) return {}
-  const parsed = JSON.parse(text)
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new HttpBodyError(400, 'INVALID_JSON', 'Malformed JSON request body')
+  }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Expected JSON object body')
+    throw new HttpBodyError(400, 'INVALID_BODY', 'Expected JSON object body')
   }
   return parsed as Record<string, unknown>
 }
@@ -373,18 +413,46 @@ export function renderSettingsDashboardHtml(): string {
 
   <script>
     (function () {
+      var ALLOWED_HOST_TOKENS = new Set([
+        '--dsw-alias-bg-base',
+        '--dsw-alias-bg-layer-1',
+        '--dsw-alias-bg-layer-2',
+        '--dsw-alias-border-l2',
+        '--dsw-alias-border-l3',
+        '--dsw-alias-label-primary',
+        '--dsw-alias-label-secondary',
+        '--dsw-alias-label-tertiary',
+        '--dsw-alias-interactive-bg-hover',
+        '--dsw-alias-state-business-primary',
+        '--dsw-alias-state-error-primary'
+      ]);
+
+      function isSafeCssTokenValue(raw) {
+        if (typeof raw !== 'string') return false;
+        var v = raw.trim();
+        if (!v || v.length > 120) return false;
+        if (/[;{}<>\\r\\n]/.test(v)) return false;
+        if (/(?:url\\s*\\(|expression\\s*\\(|javascript:|@import)/i.test(v)) return false;
+        return true;
+      }
+
       var params = new URLSearchParams(location.search);
       if (params.get('theme') === 'dark') {
         document.documentElement.setAttribute('data-theme', 'dark');
       }
       window.addEventListener('message', function (ev) {
-        if (!ev || !ev.data || ev.data.type !== 'dsh-chat-delete:theme') return;
+        if (!ev || ev.origin !== location.origin) return;
+        if (!ev.data || ev.data.type !== 'dsh-chat-delete:theme') return;
         if (ev.data.theme === 'dark' || ev.data.theme === 'light') {
           document.documentElement.setAttribute('data-theme', ev.data.theme);
         }
         if (ev.data.tokens && typeof ev.data.tokens === 'object') {
           for (var k in ev.data.tokens) {
-            document.documentElement.style.setProperty(k, ev.data.tokens[k]);
+            if (!Object.prototype.hasOwnProperty.call(ev.data.tokens, k)) continue;
+            if (!ALLOWED_HOST_TOKENS.has(k)) continue;
+            var val = ev.data.tokens[k];
+            if (!isSafeCssTokenValue(val)) continue;
+            document.documentElement.style.setProperty(k, val.trim());
           }
         }
       });
@@ -657,6 +725,21 @@ export function renderSettingsDashboardHtml(): string {
         await loadAll();
       }
 
+      function summarizeFailures(results) {
+        if (!Array.isArray(results)) return '';
+        var reasons = [];
+        for (var i = 0; i < results.length; i++) {
+          var item = results[i];
+          if (!item || item.ok || !item.message) continue;
+          var msg = String(item.message).trim();
+          if (msg && reasons.indexOf(msg) === -1) {
+            reasons.push(msg);
+            if (reasons.length >= 2) break;
+          }
+        }
+        return reasons.length > 0 ? ('：' + reasons.join('；')) : '';
+      }
+
       async function performBatchDelete(sessionIds) {
         var res = await api('./api/delete-batch', {
           method: 'POST',
@@ -666,7 +749,7 @@ export function renderSettingsDashboardHtml(): string {
         (res.deletedIds || []).forEach(function (id) { state.selected.delete(id); });
         notifyParentChanged(res.deletedIds || []);
         if (res.failedCount > 0) {
-          showNotice('已删除 ' + res.succeededCount + ' 个会话，失败 ' + res.failedCount + ' 个', false);
+          showNotice('已删除 ' + res.succeededCount + ' 个会话，失败 ' + res.failedCount + ' 个' + summarizeFailures(res.results), false);
         } else {
           showNotice('已永久删除 ' + res.succeededCount + ' 个会话（共清理 ' + (res.deletedIds || []).length + ' 个记录）', true);
         }
@@ -678,7 +761,7 @@ export function renderSettingsDashboardHtml(): string {
         state.selected.clear();
         notifyParentChanged(res.deletedIds || []);
         if (res.failedCount > 0) {
-          showNotice('已清理 ' + res.succeededCount + ' 个已归档会话，失败 ' + res.failedCount + ' 个', false);
+          showNotice('已清理 ' + res.succeededCount + ' 个已归档会话，失败 ' + res.failedCount + ' 个' + summarizeFailures(res.results), false);
         } else {
           showNotice('已永久清空全部 ' + res.succeededCount + ' 个已归档会话', true);
         }
@@ -736,6 +819,11 @@ export function renderSettingsDashboardHtml(): string {
       els.confirmBackdrop.addEventListener('click', function (ev) {
         if (ev.target === els.confirmBackdrop) closeConfirm();
       });
+      window.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape' && els.confirmBackdrop.classList.contains('open') && !state.busy) {
+          closeConfirm();
+        }
+      });
       els.confirmOk.addEventListener('click', async function () {
         if (!state.pendingConfirm || state.busy) return;
         var fn = state.pendingConfirm;
@@ -766,7 +854,7 @@ export function createSessionDeleteHttpHandler(api: SessionDeleteApi) {
     const method = (req.method ?? 'GET').toUpperCase()
     const rawUrl = req.url ?? '/'
     const parsedUrl = new URL(rawUrl, 'http://localhost')
-    const pathname = parsedUrl.pathname.replace(/^\/dsh-chat-delete/, '') || '/'
+    const pathname = normalizePluginRoutePath(parsedUrl.pathname)
 
     try {
       if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
@@ -834,6 +922,20 @@ export function createSessionDeleteHttpHandler(api: SessionDeleteApi) {
 
       sendJson(res, 404, { ok: false, code: 'NOT_FOUND', message: `Unknown route: ${method} ${pathname}` })
     } catch (error: unknown) {
+      if (error instanceof HttpBodyError) {
+        if (error.status === 413) {
+          res.setHeader('Connection', 'close')
+        }
+        sendJson(res, error.status, { ok: false, code: error.code, message: error.message })
+        if (error.status === 413) {
+          try {
+            req.destroy()
+          } catch {
+            // ignore
+          }
+        }
+        return
+      }
       const message = error instanceof Error ? error.message : String(error)
       sendJson(res, 500, { ok: false, code: 'INTERNAL_ERROR', message })
     }

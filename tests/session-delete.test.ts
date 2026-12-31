@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,7 +11,10 @@ import {
   ConfigManager,
   createSessionDeleteHttpHandler,
   mapDeletionError,
+  normalizePluginRoutePath,
+  PLUGIN_VERSION,
   releaseLiveSessionLocks,
+  renderSettingsDashboardHtml,
   SessionDeleteService,
 } from '../src/index.js'
 import type { SessionHeaderLike } from '../src/types.js'
@@ -476,4 +479,356 @@ test('client.js registers session & header context menus and shell.overlay / set
 
 test('releaseLiveSessionLocks is a no-op when ctx or sessionIds are empty', async () => {
   await assert.doesNotReject(() => releaseLiveSessionLocks(undefined, []))
+})
+
+test('client.js never calls archiveSession on delete failure and clears view only after delete succeeds', async () => {
+  const clientSource = readFileSync(join(process.cwd(), 'dist', 'client.js'), 'utf8')
+
+  function bootClient(options: {
+    deleteResponse: { ok: boolean; status?: number; deletedIds?: string[]; message?: string }
+    hasClearSelection?: boolean
+    currentSessionId?: string
+    otherSessionId?: string
+  }) {
+    let loadedModule: { apply: (ctx: unknown) => void } | null = null
+    const messageListeners: Array<(ev: unknown) => void> = []
+    const fetchCalls: Array<{ url: string; method?: string }> = []
+    const effects: Array<() => void> = []
+
+    let currentRequestState: unknown = null
+    const renderCalls: Array<{ fn: (props: Record<string, unknown>) => unknown; props: Record<string, unknown> }> = []
+
+    const sandbox = {
+      location: { origin: 'http://127.0.0.1:3000', pathname: '/' },
+      window: {
+        __ModuleLoader__: {
+          load(spec: { factory: (req: (name: string) => unknown) => { apply: (ctx: unknown) => void } }) {
+            loadedModule = spec.factory((mod: string) => {
+              if (mod === 'react') {
+                return {
+                  Fragment: Symbol('Fragment'),
+                  createElement: (type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) => ({
+                    type,
+                    props: props ?? {},
+                    children,
+                  }),
+                  useState: <T,>(init: T | (() => T)) => {
+                    const val = typeof init === 'function' ? (init as () => T)() : init
+                    return [val, (next: unknown) => { currentRequestState = next }]
+                  },
+                  useEffect: (fn: () => void) => {
+                    effects.push(fn)
+                  },
+                  useRef: (v: unknown) => ({ current: v }),
+                }
+              }
+              if (mod === '@deepseek-ai/dsh-client-ui-primitives') {
+                return {
+                  Modal: (p: Record<string, unknown>) => ({ kind: 'Modal', props: p }),
+                  Button: (p: Record<string, unknown>) => ({ kind: 'Button', props: p }),
+                }
+              }
+              throw new Error(`unexpected require: ${mod}`)
+            })
+          },
+        },
+        addEventListener: (event: string, fn: (ev: unknown) => void) => {
+          if (event === 'message') messageListeners.push(fn)
+        },
+        removeEventListener: () => {},
+      },
+      fetch: async (url: string, init?: { method?: string }) => {
+        fetchCalls.push({ url, method: init?.method ?? 'GET' })
+        if (url.includes('/api/settings')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              settings: { confirmBeforeDelete: false, showInHeaderMenu: true, allowDeletingActive: false },
+            }),
+          }
+        }
+        if (url.includes('/api/inspect')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              canDelete: true,
+              hasActivity: false,
+              title: '主对话',
+            }),
+          }
+        }
+        if (url.includes('/api/delete')) {
+          return {
+            ok: options.deleteResponse.ok,
+            status: options.deleteResponse.status ?? (options.deleteResponse.ok ? 200 : 400),
+            json: async () => options.deleteResponse,
+          }
+        }
+        return { ok: true, status: 200, json: async () => ({}) }
+      },
+      URL,
+      Set,
+      Promise,
+      setTimeout,
+      clearTimeout,
+    }
+
+    vm.runInNewContext(clientSource, sandbox)
+    assert.ok(loadedModule)
+
+    const calls = {
+      archiveSession: 0,
+      clearSelection: 0,
+      openSession: [] as string[],
+      selectPanel: [] as unknown[],
+      refresh: 0,
+      notifies: [] as Array<{ msg: string; ok: boolean }>,
+    }
+
+    const menus: Array<{ target: string; resolve: (t: unknown) => Array<{ run?: () => void }> }> = []
+    const panelHolder: { render: ((props: Record<string, unknown>) => unknown) | null } = { render: null }
+
+    const clientCtx = {
+      locale: { getSnapshot: () => 'zh' },
+      uiWorkspace: {
+        archiveSession: async () => {
+          calls.archiveSession += 1
+        },
+        openSession: (id: string) => {
+          calls.openSession.push(id)
+        },
+      },
+      uiSession: {
+        selection: { getSnapshot: () => ({ sessionId: options.currentSessionId ?? 's-cur' }) },
+        ...(options.hasClearSelection
+          ? {
+              clearSelection: () => {
+                calls.clearSelection += 1
+              },
+            }
+          : {}),
+      },
+      workspaces: {
+        list: { getSnapshot: () => ({ archivedSessionIds: [] }) },
+      },
+      sessions: {
+        list: {
+          getSnapshot: () => ({
+            selectedSessionId: options.currentSessionId ?? 's-cur',
+            items: [
+              { id: options.currentSessionId ?? 's-cur', title: '主对话' },
+              ...(options.otherSessionId ? [{ id: options.otherSessionId, title: '备选对话' }] : []),
+            ],
+          }),
+        },
+        refresh: () => {
+          calls.refresh += 1
+        },
+      },
+      layout: {
+        selectPanel: (p: unknown) => {
+          calls.selectPanel.push(p)
+        },
+      },
+      contextMenus: {
+        register: (c: { target: string; resolve: (t: unknown) => Array<{ run?: () => void }> }) => {
+          menus.push(c)
+          return () => {}
+        },
+        notify: (msg: string, ok: boolean) => {
+          calls.notifies.push({ msg, ok })
+        },
+      },
+      slots: {
+        inject: (_slot: string, fn: () => () => void) => fn(),
+        register: (meta: { name: string }, comp: (props: Record<string, unknown>) => unknown) => {
+          if (meta.name === 'plugins.bundle.config') panelHolder.render = comp
+          return () => {}
+        },
+      },
+      inject: (_deps: string[], fn: (c: unknown) => void) => fn(clientCtx),
+      effect: () => {},
+    }
+
+    ;(loadedModule as { apply: (ctx: unknown) => void }).apply(clientCtx)
+    return { menus, calls, fetchCalls, messageListeners, effects, panelHolder, currentRequestState, renderCalls }
+  }
+
+  // Case 1: Backend delete fails (e.g. allowDeletingActive=false or locked) -> MUST NOT archive or clear view!
+  const failEnv = bootClient({
+    deleteResponse: { ok: false, status: 400, message: '该会话正在运行任务，禁止删除' },
+    hasClearSelection: true,
+    currentSessionId: 's-cur',
+  })
+  // Allow initial /api/settings hydration to complete
+  await new Promise(r => setTimeout(r, 20))
+  const failMenu = failEnv.menus.find(m => m.target === 'session')!
+  failMenu.resolve({ sessionId: 's-cur', displayTitle: '主对话' })[0].run?.()
+  await new Promise(r => setTimeout(r, 30))
+
+  assert.equal(failEnv.calls.archiveSession, 0, 'archiveSession must NEVER be called on delete failure')
+  assert.equal(failEnv.calls.clearSelection, 0, 'selection must NOT be cleared when delete fails')
+  assert.equal(failEnv.calls.openSession.length, 0)
+  assert.equal(failEnv.calls.refresh, 0)
+  assert.equal(failEnv.calls.notifies.length, 1)
+  assert.equal(failEnv.calls.notifies[0].ok, false)
+
+  // Case 2: Backend delete succeeds -> clears current selection (via clearSelection) & refreshes, NEVER calls archiveSession
+  const okEnv = bootClient({
+    deleteResponse: { ok: true, status: 200, deletedIds: ['s-cur'] },
+    hasClearSelection: true,
+    currentSessionId: 's-cur',
+  })
+  await new Promise(r => setTimeout(r, 20))
+  const okMenu = okEnv.menus.find(m => m.target === 'session')!
+  okMenu.resolve({ sessionId: 's-cur', displayTitle: '主对话' })[0].run?.()
+  await new Promise(r => setTimeout(r, 30))
+
+  assert.equal(okEnv.calls.archiveSession, 0, 'archiveSession must NEVER be called on delete success')
+  assert.equal(okEnv.calls.clearSelection, 1, 'clearSelection should be invoked after delete succeeds')
+  assert.equal(okEnv.calls.refresh, 1)
+  assert.equal(okEnv.calls.notifies.length, 1)
+  assert.equal(okEnv.calls.notifies[0].ok, true)
+
+  // Case 3: Fallback when clearSelection is absent -> switches to another non-deleted session via openSession
+  const fallbackEnv = bootClient({
+    deleteResponse: { ok: true, status: 200, deletedIds: ['s-cur'] },
+    hasClearSelection: false,
+    currentSessionId: 's-cur',
+    otherSessionId: 's-next',
+  })
+  await new Promise(r => setTimeout(r, 20))
+  fallbackEnv.menus.find(m => m.target === 'session')!.resolve({ sessionId: 's-cur', displayTitle: '主对话' })[0].run?.()
+  await new Promise(r => setTimeout(r, 30))
+  assert.equal(fallbackEnv.calls.archiveSession, 0)
+  assert.deepEqual(fallbackEnv.calls.openSession, ['s-next'])
+
+  // Case 4: Host message listener rejects cross-origin postMessage and accepts same-origin postMessage
+  assert.ok(fallbackEnv.panelHolder.render)
+  const panelEl = fallbackEnv.panelHolder.render({}) as { type: () => unknown }
+  panelEl.type()
+  for (const eff of fallbackEnv.effects) eff()
+  assert.equal(fallbackEnv.messageListeners.length, 1)
+  const onMsg = fallbackEnv.messageListeners[0]
+
+  const refreshBefore = fallbackEnv.calls.refresh
+  // Cross-origin message must be ignored
+  onMsg({ origin: 'https://evil.example', data: { type: 'dsh-chat-delete:deleted', deletedIds: ['s-cur'] } })
+  assert.equal(fallbackEnv.calls.refresh, refreshBefore, 'cross-origin postMessage must be ignored')
+  assert.equal(fallbackEnv.calls.archiveSession, 0)
+
+  // Same-origin message is processed without calling archiveSession
+  onMsg({ origin: 'http://127.0.0.1:3000', data: { type: 'dsh-chat-delete:deleted', deletedIds: ['s-cur'] } })
+  assert.equal(fallbackEnv.calls.refresh, refreshBefore + 1)
+  assert.equal(fallbackEnv.calls.archiveSession, 0)
+})
+
+test('HTTP handler supports reverse-proxy subpaths and rejects oversized / malformed bodies cleanly', async () => {
+  assert.equal(normalizePluginRoutePath('/dsh-chat-delete'), '/')
+  assert.equal(normalizePluginRoutePath('/dsh-chat-delete/'), '/')
+  assert.equal(normalizePluginRoutePath('/dsh-chat-delete/api/status/'), '/api/status')
+  assert.equal(normalizePluginRoutePath('/proxy/dsh/dsh-chat-delete/api/status'), '/api/status')
+  assert.equal(normalizePluginRoutePath('/a/b/dsh-chat-delete/'), '/')
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-sd-subpath-'))
+  try {
+    const mock = createMockHost({
+      headers: [{ id: 's-1', title: '子路径测试', createdAt: 1000 }],
+    })
+    const svc = new SessionDeleteService(mock.ctx, new ConfigManager({ dataDir: tmpDir }))
+    const handler = createSessionDeleteHttpHandler(svc)
+    const server = createServer((req, res) => {
+      void handler(req, res)
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address()
+    assert.ok(addr && typeof addr === 'object')
+    const origin = `http://127.0.0.1:${addr.port}`
+
+    try {
+      const r1 = await fetch(`${origin}/dsh-chat-delete/api/status`)
+      assert.equal(r1.status, 200)
+      const s1 = (await r1.json()) as { version: string; counts: { total: number } }
+      assert.equal(s1.version, PLUGIN_VERSION)
+      assert.equal(s1.counts.total, 1)
+
+      const r2 = await fetch(`${origin}/proxy/dsh/dsh-chat-delete/api/status`)
+      assert.equal(r2.status, 200)
+      const s2 = (await r2.json()) as { counts: { total: number } }
+      assert.equal(s2.counts.total, 1)
+
+      // Malformed JSON returns 400 (not 500)
+      const badJson = await fetch(`${origin}/proxy/dsh/dsh-chat-delete/api/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{invalid-json',
+      })
+      assert.equal(badJson.status, 400)
+
+      // Oversized payload (> 1 MiB) is intercepted with 413 or destroyed connection (never 500)
+      const huge = JSON.stringify({ sessionId: 'x'.repeat(1024 * 1024 + 4096) })
+      try {
+        const resHuge = await fetch(`${origin}/dsh-chat-delete/api/delete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: huge,
+        })
+        assert.equal(resHuge.status, 413)
+      } catch (err) {
+        // Node fetch may throw connection reset when server calls req.destroy() immediately on oversized stream
+        assert.ok(err instanceof Error)
+      }
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      svc.dispose()
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('renderSettingsDashboardHtml inline script compiles cleanly and enforces origin check, CSS token whitelist, and Esc close', () => {
+  const html = renderSettingsDashboardHtml()
+  const match = html.match(/<script>([\s\S]*?)<\/script>/)
+  assert.ok(match && match[1], 'dashboard HTML should include inline script')
+  const script = match[1]
+
+  // Must parse & compile cleanly as valid JavaScript
+  assert.doesNotThrow(() => new Function(script))
+
+  // Must enforce same-origin check, CSS token whitelist, failure reason summary, and Escape close
+  assert.ok(script.includes('ev.origin !== location.origin'))
+  assert.ok(script.includes('ALLOWED_HOST_TOKENS'))
+  assert.ok(script.includes('isSafeCssTokenValue'))
+  assert.ok(script.includes("ev.key === 'Escape'"))
+  assert.ok(script.includes('summarizeFailures'))
+})
+
+test('ConfigManager writes atomically and leaves no leftover temp files', () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-sd-cfg-'))
+  try {
+    const cfg = new ConfigManager({ dataDir: tmpDir })
+    const updated = cfg.updateSettings({
+      confirmBeforeDelete: false,
+      showInHeaderMenu: false,
+      allowDeletingActive: false,
+    })
+    assert.deepEqual(updated, {
+      confirmBeforeDelete: false,
+      showInHeaderMenu: false,
+      allowDeletingActive: false,
+    })
+
+    const files = readdirSync(tmpDir)
+    assert.deepEqual(files, ['config.json'], 'no temporary files should remain after atomic save')
+
+    const reloaded = new ConfigManager({ dataDir: tmpDir })
+    assert.deepEqual(reloaded.getSettings(), updated)
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
 })

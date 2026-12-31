@@ -19,7 +19,11 @@ export {
   releaseLiveSessionLocks,
   SessionDeleteService,
 } from './deleter.js'
-export { createSessionDeleteHttpHandler, renderSettingsDashboardHtml } from './webui.js'
+export {
+  createSessionDeleteHttpHandler,
+  normalizePluginRoutePath,
+  renderSettingsDashboardHtml,
+} from './webui.js'
 export type * from './types.js'
 
 export function apply(
@@ -41,7 +45,7 @@ export function apply(
     // ignore
   }
 
-  // 2. Mount HTTP API & embedded Settings dashboard on `/dsh-session-delete`
+  // 2. Mount HTTP API & embedded Settings dashboard on `/dsh-chat-delete`
   try {
     ctx.inject(['webServer'], (subCtx) => {
       try {
