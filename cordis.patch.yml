@@ -1,0 +1,5 @@
+# DeepSeek Harness (DSH) bundle patch for dsh-chat-delete
+# Host plugin entry is ./dist/index.js; native UI client module is declared by package.json dsh.client.
+- insert:
+    - id: dsh-chat-delete
+      name: dsh-chat-delete

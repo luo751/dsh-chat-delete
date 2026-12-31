@@ -1,0 +1,81 @@
+{
+  "name": "dsh-chat-delete",
+  "version": "0.1.0",
+  "description": "Permanent conversation deletion plugin for DeepSeek Harness (DSH): adds native sidebar & header 'Delete Session' context menu actions with confirmation modal, safe live-agent lock release, and a batch archived-session cleanup panel.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./client": "./dist/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "cordis.patch.yml",
+    "LICENSE",
+    "README.md"
+  ],
+  "author": "luo751",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/luo751/dsh-chat-delete.git"
+  },
+  "homepage": "https://github.com/luo751/dsh-chat-delete#readme",
+  "bugs": {
+    "url": "https://github.com/luo751/dsh-chat-delete/issues"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ],
+      "platform": "web"
+    }
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "session-delete",
+    "conversation-delete"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0",
+    "dsh": ">=0.2.0-rc.0 || >=0.3.0-rc.0 || >=0.4.0-rc.0 || >=1.0.0"
+  },
+  "scripts": {
+    "clean": "node -e \"const fs=require('node:fs'); fs.rmSync('dist',{recursive:true,force:true}); fs.rmSync('dist-tests',{recursive:true,force:true});\"",
+    "build": "tsc -p tsconfig.json && node -e \"require('node:fs').copyFileSync('src/client.js','dist/client.js')\"",
+    "build:tests": "tsc -p tsconfig.test.json",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "prepare": "npm run build",
+    "prepublishOnly": "npm run typecheck && npm test",
+    "test": "npm run clean && npm run build && npm run build:tests && node --test dist-tests/tests/*.test.js"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.0.0-0 <5.0.0",
+    "@deepseek-ai/schemastery": ">=3.18.0-0 <5.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.2.1",
+    "@deepseek-ai/schemastery": "^3.20.1",
+    "@types/node": "^22.13.10",
+    "typescript": "^5.8.2"
+  }
+}
