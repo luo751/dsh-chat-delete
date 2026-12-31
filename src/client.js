@@ -288,7 +288,10 @@ window.__ModuleLoader__.load({
           var it = items[i]
           if (it && (it.id === sessionId || it.sessionId === sessionId)) {
             if (it.title && String(it.title).trim()) return String(it.title).trim()
-            if (it.projectionValues && it.projectionValues.title && it.projectionValues.title.title) {
+            if (it.projectionValues && typeof it.projectionValues.title === 'string' && it.projectionValues.title.trim()) {
+              return it.projectionValues.title.trim()
+            }
+            if (it.projectionValues && it.projectionValues.title && typeof it.projectionValues.title.title === 'string') {
               return String(it.projectionValues.title.title).trim()
             }
           }

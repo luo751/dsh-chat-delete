@@ -508,10 +508,11 @@ export function renderSettingsDashboardHtml(): string {
 
           var info = document.createElement('div');
           info.style.minWidth = '0';
+          var displayTitle = (s.title && s.title !== s.sessionId) ? s.title : '未命名会话';
           var titleEl = document.createElement('div');
           titleEl.className = 'row-title';
-          titleEl.title = s.title;
-          titleEl.textContent = s.title || s.sessionId;
+          titleEl.title = displayTitle;
+          titleEl.textContent = displayTitle;
           var subEl = document.createElement('div');
           subEl.className = 'row-sub';
           subEl.title = s.sessionId;

@@ -21,7 +21,7 @@ import type {
 
 const EFFECT_SYMBOL = Symbol.for('cordis.effect')
 export const PLUGIN_NAME = 'dsh-chat-delete'
-export const PLUGIN_VERSION = '0.1.0'
+export const PLUGIN_VERSION = '0.1.1'
 
 function getService<T>(ctx: Context | undefined, key: string): T | undefined {
   if (!ctx) return undefined
@@ -332,6 +332,17 @@ export class SessionDeleteService implements SessionDeleteApi {
     const projections = getService<DshSessionProjectionsLike>(this.ctx, 'sessionProjections')
     if (!projections) return undefined
     try {
+      const keys = typeof projections.summaryKeys === 'function' ? projections.summaryKeys() : ['title', 'sessionListMetadata']
+      if (live !== undefined && typeof projections.getProjections === 'function') {
+        const snap = projections.getProjections(live, keys)
+        if (snap && !('error' in snap && snap.error) && snap.values) return snap.values
+      }
+      if (typeof projections.getProjectionsFromCache === 'function') {
+        const cached =
+          projections.getProjectionsFromCache(header, keys) ??
+          projections.getProjectionsFromCache(header, ['title'], { acceptLowerFormatVersion: true })
+        if (cached?.values) return cached.values
+      }
       if (typeof projections.snapshotWireSummary === 'function') {
         const snap = projections.snapshotWireSummary(header, live)
         if (snap?.values) return snap.values

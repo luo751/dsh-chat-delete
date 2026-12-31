@@ -71,6 +71,16 @@ export interface DshAgentsServiceLike {
 }
 
 export interface DshSessionProjectionsLike {
+  summaryKeys?(): ReadonlySet<string> | readonly string[]
+  getProjections?(
+    subject: SessionLike,
+    keys?: ReadonlySet<string> | readonly string[],
+  ): { values?: Record<string, unknown>; error?: unknown } | undefined
+  getProjectionsFromCache?(
+    header: SessionHeaderLike,
+    keys?: ReadonlySet<string> | readonly string[],
+    options?: { readonly acceptLowerFormatVersion?: boolean },
+  ): { values?: Record<string, unknown> } | undefined
   snapshotWireSummary?(header: SessionHeaderLike, live?: SessionLike): {
     values?: Record<string, unknown>
   } | undefined

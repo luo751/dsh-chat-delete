@@ -91,9 +91,15 @@ function createMockHost(options?: {
       list: () => [],
     },
     sessionProjections: {
-      snapshotWireSummary: (header: SessionHeaderLike) => ({
+      summaryKeys: () => new Set(['title', 'sessionListMetadata']),
+      getProjections: (session: { header: SessionHeaderLike }) => ({
         values: {
-          title: header.title ? { title: header.title } : undefined,
+          title: session.header.title ?? null,
+        },
+      }),
+      getProjectionsFromCache: (header: SessionHeaderLike) => ({
+        values: {
+          title: header.title ?? null,
         },
       }),
     },
@@ -236,8 +242,13 @@ test('deleteSession releases live agent lock and cascades descendants without af
     // Inspect reports active turn and 1 descendant
     const inspected = await svc.inspectSession('s-live')
     assert.equal(inspected.canDelete, true)
+    assert.equal(inspected.title, '主对话')
     assert.equal(inspected.descendantCount, 1)
     assert.equal(inspected.hasActivity, true)
+
+    const listed = await svc.listSessions()
+    assert.equal(listed.find(s => s.sessionId === 's-live')?.title, '主对话')
+    assert.equal(listed.find(s => s.sessionId === 's-other')?.title, '另一个活跃对话')
 
     // Permanent delete releases live write lock for s-live, removes s-live + s-live-sub, preserves s-other
     const res = await svc.deleteSession('s-live')

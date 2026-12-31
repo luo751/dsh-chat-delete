@@ -1,6 +1,6 @@
 {
   "name": "dsh-chat-delete",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Permanent conversation deletion plugin for DeepSeek Harness (DSH): adds native sidebar & header 'Delete Session' context menu actions with confirmation modal, safe live-agent lock release, and a batch archived-session cleanup panel.",
   "type": "module",
   "main": "./dist/index.js",
